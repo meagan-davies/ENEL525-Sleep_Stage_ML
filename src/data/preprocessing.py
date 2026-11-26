@@ -44,12 +44,10 @@ def preprocess_recording(edf_path):
 
         X.append(epoch)
         y.append(LABEL_MAP[event.stage_hum])
-        onsets.append(event.onset)
 
     return (
         np.asarray(X, dtype=np.float32),
         np.asarray(y, dtype=np.int64),
-        np.asarray(onsets)
     )
 
 
@@ -67,13 +65,12 @@ if __name__ == "__main__":
         recording_id = edf_path.parts[-3]
         print(f"Processing {i}/{len(edf_files)}: {recording_id}")
 
-        X, y, onsets = preprocess_recording(edf_path)
+        X, y = preprocess_recording(edf_path)
 
         np.savez_compressed(
             OUTPUT_DIR / f"{recording_id}.npz",
             X=X,
             y=y,
-            onsets=onsets
         )
 
         class_counts += np.bincount(y, minlength=3)

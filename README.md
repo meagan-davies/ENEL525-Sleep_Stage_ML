@@ -39,6 +39,5 @@ The script processes the PSG recordings by:
 - Excluding annotations with unsupported or invalid labels
 
 Processed recordings are saved as individual .npz files in data/processed/. Each file contains:
-- X: EEG signal epochs.
-- y: Corresponding sleep-stage labels.
-- onsets: Original annotation onset times.
+- X: EEG signal epochs
+- y: Corresponding sleep-stage labels
