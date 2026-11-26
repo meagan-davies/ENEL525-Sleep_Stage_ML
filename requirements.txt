@@ -1,0 +1,6 @@
+mne
+pandas
+numpy
+scipy
+scikit-learn
+matplotlib
