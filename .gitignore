@@ -1,6 +1,6 @@
 # Project Specific
 data/*
-processed_data/*
+data-test/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

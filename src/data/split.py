@@ -3,36 +3,48 @@ from pathlib import Path
 
 import numpy as np
 
-# Configuration
+# Configuration (follows the reference paper: subject-wise K-fold CV, training data split 85/15 into train/val)
 DATA_DIR = Path(__file__).resolve().parents[2] / "data"
-PROC_DIR, SPLIT_DIR = DATA_DIR / "processed", DATA_DIR / "splits"
+PROCESSED_DIR = DATA_DIR / "processed"
+FOLDS_FILE = DATA_DIR / "folds.json"
 SEED = 42
-N_SUBJECTS = 40  # subset of recordings (None = use all); ~2.5 GB in RAM at 100 Hz
-SFREQ = 100
-TRAIN_FRAC, VAL_FRAC = 0.8, 0.1  # remaining 10% is test
+N_SUBJECTS = 20  # subset of recordings to use
+N_FOLDS = 10      # 10 folds
+VAL_FRACTION = 1/9
+
+
+def create_folds(recording_ids, n_folds, val_fraction, seed):
+    """Each recording is in the test set of exactly one fold; the rest is split into train/val by recording."""
+    rng = np.random.default_rng(seed)
+    shuffled = [recording_ids[i] for i in rng.permutation(len(recording_ids))]
+    test_groups = [group.tolist() for group in np.array_split(shuffled, n_folds)]
+
+    folds = []
+    for fold_number, test_ids in enumerate(test_groups):
+        remaining = [r for r in shuffled if r not in test_ids]
+        n_val = round(val_fraction * len(remaining))
+        folds.append({"train": remaining[n_val:], "val": remaining[:n_val], "test": test_ids})
+
+    return folds
+
 
 if __name__ == "__main__":
 
-    SPLIT_DIR.mkdir(exist_ok=True)
+    # Use only recordings that kept at least one valid epoch
+    recording_ids = []
+    for path in sorted(PROCESSED_DIR.glob("sub-*.npz")):
+        if len(np.load(path)["y"]) > 0:
+            recording_ids.append(path.stem)
 
-    # Shuffle whole recordings (never epochs) so no participant appears in two splits
-    files = sorted(PROC_DIR.glob("sub-*.npz"))
-    files = [files[i] for i in np.random.default_rng(SEED).permutation(len(files))][:N_SUBJECTS]
-    n_train, n_val = round(TRAIN_FRAC * len(files)), round(VAL_FRAC * len(files))
-    splits = {"train": files[:n_train], "val": files[n_train:n_train + n_val], "test": files[n_train + n_val:]}
+    # Random subset of recordings
+    rng = np.random.default_rng(SEED)
+    subset = [recording_ids[i] for i in rng.permutation(len(recording_ids))[:N_SUBJECTS]]
 
-    for name, group in splits.items():
-        X, y, subj = [], [], []
-        for f in group:
-            d = np.load(f)
-            if len(d["y"]) == 0:
-                continue
-            X.append(d["X"]); y.append(d["y"]); subj += [f.stem] * len(d["y"])
+    folds = create_folds(subset, N_FOLDS, VAL_FRACTION, SEED)
 
-        X, y, subj = np.concatenate(X), np.concatenate(y), np.array(subj)
-        np.savez(SPLIT_DIR / f"{name}.npz", X=X, y=y, subject=subj, sfreq=SFREQ)
-        print(f"{name}: {len(group)} recordings, X {X.shape}, class counts {np.bincount(y, minlength=3)}")
+    with open(FOLDS_FILE, "w") as f:
+        json.dump(folds, f, indent=2)
 
-    # Record which recordings went where (for the report and reproducibility)
-    with open(SPLIT_DIR / "split_subjects.json", "w") as f:
-        json.dump({k: [p.stem for p in v] for k, v in splits.items()}, f, indent=2)
+    print(f"{len(subset)} recordings, {N_FOLDS} folds")
+    print(f"Fold 0: train {len(folds[0]['train'])}, val {len(folds[0]['val'])}, test {len(folds[0]['test'])}")
+    print(f"Saved to {FOLDS_FILE}")
