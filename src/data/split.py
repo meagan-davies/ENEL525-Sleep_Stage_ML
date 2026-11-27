@@ -8,9 +8,9 @@ DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 PROCESSED_DIR = DATA_DIR / "processed"
 FOLDS_FILE = DATA_DIR / "folds.json"
 SEED = 42
-N_SUBJECTS = 20  # subset of recordings to use
+N_SUBJECTS = None  # subset of recordings to use
 N_FOLDS = 10      # 10 folds
-VAL_FRACTION = 1/9
+VAL_FRACTION = 0.1
 
 
 def create_folds(recording_ids, n_folds, val_fraction, seed):
