@@ -1,15 +1,16 @@
 import copy
 import itertools
 import json
-import random
 import time
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.optim as optim
 from sklearn.metrics import (
     ConfusionMatrixDisplay,
     accuracy_score,
@@ -18,6 +19,7 @@ from sklearn.metrics import (
     precision_score,
     recall_score,
 )
+from torch.utils.data import DataLoader, Dataset
 
 # Configuration
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,19 +30,22 @@ EEG_CHANNELS = ["PSG_F3", "PSG_F4", "PSG_C3", "PSG_C4", "PSG_O1", "PSG_O2"]  # o
 CLASSES = ["Wake", "NREM", "REM"]
 SEED = 42
 
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
 # Experiment: control is one frontal channel + causal; change these for the ablations
 CHANNELS = ["PSG_F3"]
 CAUSAL = True
 RUN_NAME = "_".join(CHANNELS + ["causal" if CAUSAL else "noncausal"])
+N_FOLDS_TO_RUN = 5  # first 5 of the 10 folds (each one is an 80/10/10 split); None = all
 
-# Model and training (laptop settings; paper uses 256 filters in the last block and 100 iterations)
+# Model and training ("iteration" = one pass over the training data, to avoid confusion with 30 s EEG epochs)
 N_SAMPLES = 3000
-ENCODER_FILTERS = [(16, 5), (32, 3), (32, 3), (64, 3)]  # (filters, kernel) per block
+ENCODER_FILTERS = [(16, 5), (32, 3), (32, 3), (64, 3)]  # (filters, kernel) per block; paper uses 256 in the last block
 KERNEL = 3  # temporal kernel -> sees 7 epochs (3.5 min)
-BATCH_EPOCHS = 100  # consecutive epochs per training step
-MAX_ITERATIONS, PATIENCE = 15, 5
-GRID = {"lr": [3e-4, 1e-3, 3e-3], "dropout": [0.01]}  # searched on the validation set of fold 0 (higher lr than the paper: far fewer iterations)
-TUNE_ITERATIONS = 6
+CHUNK_EPOCHS = 100  # consecutive epochs per training step
+ITERATIONS, PATIENCE = 15, 5
+GRID = {"lr": [3e-4, 1e-3], "dropout": [0.01, 0.2]}  # searched on the validation set of fold 0, dropout of 0.2 preformed worse
+TUNE_ITERATIONS = 8
 
 
 # Model: encodes each 30 s epoch separately, then looks at neighbouring epochs
@@ -50,8 +55,7 @@ class EpochEncoder(nn.Module):
         super().__init__()
 
         # Four blocks of: conv, conv, max pooling, spatial dropout
-        layers = []
-        in_channels = n_channels
+        layers, in_channels = [], n_channels
         for filters, kernel in ENCODER_FILTERS:
             layers += [
                 nn.Conv1d(in_channels, filters, kernel, padding="same"), nn.ReLU(),
@@ -100,12 +104,10 @@ class SleepCNN(nn.Module):
                 nn.init.kaiming_normal_(module.weight, nonlinearity="relu")
                 nn.init.zeros_(module.bias)
 
-    def classify(self, codes):
-        # (n_epochs, 64) -> (1, 64, n_epochs) -> class scores (n_epochs, 3)
-        return self.temporal(codes.T.unsqueeze(0)).squeeze(0).T
-
     def forward(self, x):
-        return self.classify(self.encoder(x))
+        # x: consecutive epochs of one recording (n_epochs, channels, 3000); encoded in pieces to save memory
+        codes = torch.cat([self.encoder(piece) for piece in x.split(200)])  # (n_epochs, 64)
+        return self.temporal(codes.T.unsqueeze(0)).squeeze(0).T  # (n_epochs, 3) class scores
 
 
 # Data
@@ -113,9 +115,7 @@ def find_runs(epoch_index):
 
     # Removing artifacts leaves gaps, so split each night into stretches of consecutive epochs
     breaks = list(np.where(np.diff(epoch_index) != 1)[0] + 1)
-    starts = [0] + breaks
-    stops = breaks + [len(epoch_index)]
-    return list(zip(starts, stops))
+    return list(zip([0] + breaks, breaks + [len(epoch_index)]))
 
 
 def load_recordings(recording_ids):
@@ -135,122 +135,163 @@ def get_channel_stats(recordings, train_ids):
     return train_data.mean(axis=(0, 2), keepdims=True), train_data.std(axis=(0, 2), keepdims=True)
 
 
-def to_tensor(X, mean, std):
-    return torch.from_numpy((X - mean) / std)  # z-score
+class SleepDataset(Dataset):
+    """Stretches of consecutive epochs, z-scored. chunk_epochs=None gives one item per whole stretch (for evaluation)."""
+
+    def __init__(self, recordings, ids, mean, std, chunk_epochs=None):
+        self.recordings, self.mean, self.std = recordings, mean, std
+        self.items = []  # (recording_id, start, stop)
+        for recording_id in ids:
+            for run_start, run_stop in recordings[recording_id][2]:
+                step = chunk_epochs or (run_stop - run_start)
+                for start in range(run_start, run_stop, step):
+                    self.items.append((recording_id, start, min(start + step, run_stop)))
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, idx):
+        recording_id, start, stop = self.items[idx]
+        X, y, _ = self.recordings[recording_id]
+        return torch.from_numpy((X[start:stop] - self.mean) / self.std), torch.from_numpy(y[start:stop])
 
 
-def make_chunks(recordings, train_ids):
-
-    # Each chunk is up to BATCH_EPOCHS consecutive epochs from one recording (one training step)
-    chunks = []
-    for recording_id in train_ids:
-        for start, stop in recordings[recording_id][2]:
-            for chunk_start in range(start, stop, BATCH_EPOCHS):
-                chunks.append((recording_id, chunk_start, min(chunk_start + BATCH_EPOCHS, stop)))
-    return chunks
+def make_loader(recordings, ids, mean, std, chunk_epochs=None, shuffle=False):
+    # batch_size=None: every item is already a batch of consecutive epochs
+    return DataLoader(SleepDataset(recordings, ids, mean, std, chunk_epochs), batch_size=None, shuffle=shuffle)
 
 
-def predict_recording(model, recording, mean, std):
+def get_class_weights(recordings, train_ids):
 
-    X, y, runs = recording
-    true_labels, predicted_labels = [], []
+    # Wake and REM are rare, so mistakes on them count more (stops the model predicting NREM everywhere)
+    labels = np.concatenate([recordings[i][1] for i in train_ids])
+    return torch.tensor(len(labels) / (3 * np.bincount(labels, minlength=3)), dtype=torch.float32)
+
+
+# Training and evaluation
+def train_one_iteration(model, loader, criterion, optimizer):
+
+    model.train()
+    total_loss, total = 0.0, 0
+    for x, y in loader:
+        x, y = x.to(device), y.to(device)
+        optimizer.zero_grad()
+        loss = criterion(model(x), y)
+        loss.backward()
+        optimizer.step()
+        total_loss += loss.item() * len(y)
+        total += len(y)
+    return total_loss / total
+
+
+def evaluate(model, loader, criterion):
 
     model.eval()
+    total_loss, total, preds, targets = 0.0, 0, [], []
     with torch.no_grad():
-        for start, stop in runs:
-            x = to_tensor(X[start:stop], mean, std)
-            codes = torch.cat([model.encoder(chunk) for chunk in x.split(200)])  # in chunks to save memory
-            predicted_labels.append(model.classify(codes).argmax(dim=1).numpy())
-            true_labels.append(y[start:stop])
+        for x, y in loader:
+            x, y = x.to(device), y.to(device)
+            out = model(x)
+            total_loss += criterion(out, y).item() * len(y)
+            total += len(y)
+            preds.append(out.argmax(dim=1).cpu())
+            targets.append(y.cpu())
 
-    return np.concatenate(true_labels), np.concatenate(predicted_labels)
+    preds, targets = torch.cat(preds).numpy(), torch.cat(targets).numpy()
+    return total_loss / total, accuracy_score(targets, preds), f1_score(targets, preds, average="macro")
 
 
-# Training
-def train_model(recordings, fold, lr, dropout, max_iterations, mean, std):
+def predict(model, loader):
 
-    torch.manual_seed(SEED)
-    random.seed(SEED)
-    model = SleepCNN(len(CHANNELS), CAUSAL, dropout)
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    model.eval()
+    preds, targets = [], []
+    with torch.no_grad():
+        for x, y in loader:
+            preds.append(model(x.to(device)).argmax(dim=1).cpu())
+            targets.append(y)
+    return torch.cat(preds).numpy(), torch.cat(targets).numpy()
 
-    # Class weights: Wake and REM are rare, so mistakes on them count more (stops the model predicting NREM everywhere)
-    train_labels = np.concatenate([recordings[i][1] for i in fold["train"]])
-    class_counts = np.bincount(train_labels, minlength=3)
-    weights = torch.tensor(len(train_labels) / (3 * class_counts), dtype=torch.float32)
-    loss_function = nn.CrossEntropyLoss(weight=weights)
 
-    chunks = make_chunks(recordings, fold["train"])
-    n_train_epochs = sum(stop - start for _, start, stop in chunks)
-    best_f1, best_weights, wait = -1, None, 0
-    history = []
+def fit(model, train_loader, val_loader, iterations, lr, class_weights):
 
-    for iteration in range(1, max_iterations + 1):
+    model = model.to(device)
+    criterion = nn.CrossEntropyLoss(weight=class_weights.to(device))
+    optimizer = optim.Adam(model.parameters(), lr=lr)
+    hist = {"train_loss": [], "val_loss": [], "val_acc": [], "val_f1": []}
+    best_f1, best_state, wait = -1.0, None, 0
 
-        # One pass over the training data
-        start_time = time.time()
-        model.train()
-        random.shuffle(chunks)
-        total_loss = 0
+    for iteration in range(1, iterations + 1):
+        t0 = time.time()
+        train_loss = train_one_iteration(model, train_loader, criterion, optimizer)
+        val_loss, val_acc, val_f1 = evaluate(model, val_loader, criterion)
+        for key, value in zip(hist, (train_loss, val_loss, val_acc, val_f1)):
+            hist[key].append(value)
+        print(f"  Iteration {iteration:2d}/{iterations} | train loss {train_loss:.3f} | val loss {val_loss:.3f} acc {val_acc:.3f} F1 {val_f1:.3f} | {time.time() - t0:.0f}s")
 
-        for recording_id, start, stop in chunks:
-            X, y, _ = recordings[recording_id]
-            x_batch = to_tensor(X[start:stop], mean, std)
-            y_batch = torch.from_numpy(y[start:stop])
-
-            optimizer.zero_grad()
-            loss = loss_function(model(x_batch), y_batch)
-            loss.backward()
-            optimizer.step()
-            total_loss += loss.item() * len(y_batch)
-
-        # Validation
-        results = [predict_recording(model, recordings[i], mean, std) for i in fold["val"]]
-        true_labels = np.concatenate([r[0] for r in results])
-        predicted_labels = np.concatenate([r[1] for r in results])
-        val_accuracy = accuracy_score(true_labels, predicted_labels)
-        val_f1 = f1_score(true_labels, predicted_labels, average="macro")
-
-        history.append({"train_loss": total_loss / n_train_epochs, "val_accuracy": val_accuracy, "val_f1": val_f1})
-        print(f"  iteration {iteration} ({time.time() - start_time:.0f} s): loss {history[-1]['train_loss']:.4f}, val acc {val_accuracy:.4f}, val F1 {val_f1:.4f}")
-
-        # Keep the best model and stop early if validation F1 stops improving
+        # Keep the best model (validation macro-F1) and stop early if it stops improving
         if val_f1 > best_f1:
-            best_f1, best_weights, wait = val_f1, copy.deepcopy(model.state_dict()), 0
+            best_f1, best_state, wait = val_f1, copy.deepcopy(model.state_dict()), 0
         else:
             wait += 1
             if wait >= PATIENCE:
                 break
 
-    model.load_state_dict(best_weights)
-    return model, history, best_f1
+    model.load_state_dict(best_state)
+    return hist
 
 
-def tune_hyperparameters(recordings, fold):
+def train_fold(recordings, fold, lr, dropout, iterations):
+
+    torch.manual_seed(SEED)
+    mean, std = get_channel_stats(recordings, fold["train"])
+    train_loader = make_loader(recordings, fold["train"], mean, std, CHUNK_EPOCHS, shuffle=True)
+    val_loader = make_loader(recordings, fold["val"], mean, std)
+    model = SleepCNN(len(CHANNELS), CAUSAL, dropout)
+    hist = fit(model, train_loader, val_loader, iterations, lr, get_class_weights(recordings, fold["train"]))
+    return model, hist, mean, std
+
+
+def tune(recordings, fold):
 
     # Grid search on the validation set of fold 0 (test data is never used)
-    mean, std = get_channel_stats(recordings, fold["train"])
-    search = []
-
+    rows = []
     for lr, dropout in itertools.product(GRID["lr"], GRID["dropout"]):
         print(f"Tuning: lr={lr}, dropout={dropout}")
-        _, _, val_f1 = train_model(recordings, fold, lr, dropout, TUNE_ITERATIONS, mean, std)
-        search.append({"lr": lr, "dropout": dropout, "val_f1": val_f1})
+        _, hist, _, _ = train_fold(recordings, fold, lr, dropout, TUNE_ITERATIONS)
+        rows.append({"lr": lr, "dropout": dropout, "best_val_f1": max(hist["val_f1"])})
 
-    best = max(search, key=lambda result: result["val_f1"])
-    print(f"Best: lr={best['lr']}, dropout={best['dropout']}, val F1={best['val_f1']:.4f}\n")
-    return best, search
+    print(pd.DataFrame(rows).to_string(index=False))
+    best = max(rows, key=lambda row: row["best_val_f1"])
+    print(f"Best: lr={best['lr']}, dropout={best['dropout']}\n")
+    return best, rows
 
 
-# Evaluation and plots
-def subject_metrics(true_labels, predicted_labels):
+# Results
+def get_metrics(true, pred):
 
     return {
-        "accuracy": accuracy_score(true_labels, predicted_labels),
-        "precision": precision_score(true_labels, predicted_labels, average="macro", zero_division=0),
-        "recall": recall_score(true_labels, predicted_labels, average="macro", zero_division=0),
-        "f1": f1_score(true_labels, predicted_labels, average="macro", zero_division=0),
+        "accuracy": accuracy_score(true, pred),
+        "precision": precision_score(true, pred, average="macro", zero_division=0),
+        "recall": recall_score(true, pred, average="macro", zero_division=0),
+        "f1": f1_score(true, pred, average="macro", zero_division=0),
     }
+
+
+def plot_history(hist, title):
+
+    fig, ax = plt.subplots(1, 2, figsize=(11, 3.5))
+    ax[0].plot(hist["train_loss"], label="train")
+    ax[0].plot(hist["val_loss"], label="validation")
+    ax[0].set(xlabel="Iteration", ylabel="Weighted cross-entropy loss", title=f"{title}: loss")
+    ax[1].plot(hist["val_acc"], label="val accuracy")
+    ax[1].plot(hist["val_f1"], label="val macro-F1")
+    ax[1].set(xlabel="Iteration", title=f"{title}: validation scores")
+    for a in ax:
+        a.legend()
+        a.grid(alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(OUT_DIR / f"{RUN_NAME}_learning_curve.png", dpi=200)
+    plt.close()
 
 
 def save_confusion_matrix(confusion):
@@ -262,58 +303,48 @@ def save_confusion_matrix(confusion):
     plt.close()
 
 
-def save_learning_curve(history):
-
-    plt.plot([h["train_loss"] for h in history], label="Train loss")
-    plt.plot([h["val_accuracy"] for h in history], label="Val accuracy")
-    plt.plot([h["val_f1"] for h in history], label="Val macro-F1")
-    plt.xlabel("Iteration")
-    plt.title(f"{RUN_NAME} learning curve (fold 0)")
-    plt.legend()
-    plt.savefig(OUT_DIR / f"{RUN_NAME}_learning_curve.png", dpi=200, bbox_inches="tight")
-    plt.close()
-
-
 if __name__ == "__main__":
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     with open(FOLDS_FILE) as f:
-        folds = json.load(f)
+        folds = json.load(f)[:N_FOLDS_TO_RUN]
+    print(f"Device: {device}, run: {RUN_NAME}, folds: {len(folds)}")
 
     # Load every recording once (only the selected channels)
     all_ids = sorted({i for fold in folds for split in ("train", "val", "test") for i in fold[split]})
     recordings = load_recordings(all_ids)
 
     # 1. Hyperparameter search
-    best, search = tune_hyperparameters(recordings, folds[0])
+    best, search = tune(recordings, folds[0])
 
-    # 2. Cross-validation: every recording is tested once, by a model that never saw it
-    subject_results = []
-    confusion = np.zeros((3, 3), dtype=int)
+    # 2. Cross-validation: every test recording is predicted by a model that never saw it
+    results, confusion = [], np.zeros((3, 3), dtype=int)
 
     for fold_number, fold in enumerate(folds):
         print(f"Fold {fold_number + 1}/{len(folds)}")
-        mean, std = get_channel_stats(recordings, fold["train"])
-        model, history, _ = train_model(recordings, fold, best["lr"], best["dropout"], MAX_ITERATIONS, mean, std)
+        model, hist, mean, std = train_fold(recordings, fold, best["lr"], best["dropout"], ITERATIONS)
 
         if fold_number == 0:
-            save_learning_curve(history)
+            plot_history(hist, RUN_NAME)
 
         for recording_id in fold["test"]:
-            true_labels, predicted_labels = predict_recording(model, recordings[recording_id], mean, std)
-            metrics = subject_metrics(true_labels, predicted_labels)
-            metrics["subject"] = recording_id
-            subject_results.append(metrics)
-            confusion += confusion_matrix(true_labels, predicted_labels, labels=[0, 1, 2])
+            pred, true = predict(model, make_loader(recordings, [recording_id], mean, std))
+            metrics = get_metrics(true, pred)
+            metrics["recording"] = recording_id
+            results.append(metrics)
+            confusion += confusion_matrix(true, pred, labels=[0, 1, 2])
 
-    # 3. Average over subjects
+    # 3. Average over recordings (mean ± std) and per-class accuracy
     summary = {}
     for metric in ["accuracy", "precision", "recall", "f1"]:
-        values = [result[metric] for result in subject_results]
+        values = [r[metric] for r in results]
         summary[metric] = {"mean": float(np.mean(values)), "std": float(np.std(values))}
         print(f"Test {metric}: {summary[metric]['mean']:.4f} ± {summary[metric]['std']:.4f}")
 
+    per_class_acc = confusion.diagonal() / confusion.sum(axis=1)
+    print("Per-class accuracy:", dict(zip(CLASSES, per_class_acc.round(3))))
+
     save_confusion_matrix(confusion)
     with open(OUT_DIR / f"{RUN_NAME}_results.json", "w") as f:
-        json.dump({"best_params": best, "search": search, "summary": summary,
-                   "confusion_matrix": confusion.tolist(), "subjects": subject_results}, f, indent=2)
+        json.dump({"best_params": best, "search": search, "summary": summary, "per_class_accuracy": per_class_acc.tolist(),
+                   "confusion_matrix": confusion.tolist(), "recordings": results}, f, indent=2)
