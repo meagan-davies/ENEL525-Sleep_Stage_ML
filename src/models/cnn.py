@@ -32,11 +32,10 @@ SEED = 42
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-# Experiment: control is one frontal channel + causal; change these for the ablations
-CHANNELS = ["PSG_F3"]
+# Experiment: all six EEG channels, causal. The paper's control is one frontal channel: CHANNELS = ["PSG_F3"]
+CHANNELS = EEG_CHANNELS
 CAUSAL = True
-RUN_NAME = "_".join(CHANNELS + ["causal" if CAUSAL else "noncausal"])
-N_FOLDS_TO_RUN = 5  # first 5 of the 10 folds (each one is an 80/10/10 split); None = all
+RUN_NAME = ("all_EEG" if CHANNELS == EEG_CHANNELS else "_".join(CHANNELS)) + ("_causal" if CAUSAL else "_noncausal")
 
 # Model and training ("iteration" = one pass over the training data, to avoid confusion with 30 s EEG epochs)
 N_SAMPLES = 3000
@@ -44,7 +43,7 @@ ENCODER_FILTERS = [(16, 5), (32, 3), (32, 3), (64, 3)]  # (filters, kernel) per 
 KERNEL = 3  # temporal kernel -> sees 7 epochs (3.5 min)
 CHUNK_EPOCHS = 100  # consecutive epochs per training step
 ITERATIONS, PATIENCE = 15, 5
-GRID = {"lr": [3e-4, 1e-3], "dropout": [0.01, 0.2]}  # searched on the validation set of fold 0, dropout of 0.2 preformed worse
+GRID = {"lr": [3e-4], "dropout": [0.01]}  # dropout 0.2 and lr 1e-3 performed worse in an earlier search on fold 0
 TUNE_ITERATIONS = 8
 
 
@@ -124,15 +123,23 @@ def load_recordings(recording_ids):
     recordings = {}
     for recording_id in recording_ids:
         data = np.load(PROCESSED_DIR / f"{recording_id}.npz")
-        recordings[recording_id] = (data["X"][:, channel_idx], data["y"], find_runs(data["epoch_index"]))
+        recordings[recording_id] = (data["X"][:, channel_idx].astype(np.float16), data["y"], find_runs(data["epoch_index"]))  # float16 halves the RAM
     return recordings
 
 
 def get_channel_stats(recordings, train_ids):
 
-    # Mean and std per channel from the training recordings only (no leakage)
-    train_data = np.concatenate([recordings[i][0] for i in train_ids])
-    return train_data.mean(axis=(0, 2), keepdims=True), train_data.std(axis=(0, 2), keepdims=True)
+    # Mean and std per channel from the training recordings only (no leakage), one recording at a time to save memory
+    total, total_squared, count = 0, 0, 0
+    for recording_id in train_ids:
+        X = recordings[recording_id][0].astype(np.float64)
+        total = total + X.sum(axis=(0, 2), keepdims=True)
+        total_squared = total_squared + (X ** 2).sum(axis=(0, 2), keepdims=True)
+        count += X.shape[0] * X.shape[2]
+
+    mean = total / count
+    std = np.sqrt(total_squared / count - mean ** 2)
+    return mean.astype(np.float32), std.astype(np.float32)
 
 
 class SleepDataset(Dataset):
@@ -153,7 +160,7 @@ class SleepDataset(Dataset):
     def __getitem__(self, idx):
         recording_id, start, stop = self.items[idx]
         X, y, _ = self.recordings[recording_id]
-        return torch.from_numpy((X[start:stop] - self.mean) / self.std), torch.from_numpy(y[start:stop])
+        return torch.from_numpy((X[start:stop].astype(np.float32) - self.mean) / self.std), torch.from_numpy(y[start:stop])
 
 
 def make_loader(recordings, ids, mean, std, chunk_epochs=None, shuffle=False):
@@ -307,7 +314,7 @@ if __name__ == "__main__":
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     with open(FOLDS_FILE) as f:
-        folds = json.load(f)[:N_FOLDS_TO_RUN]
+        folds = json.load(f)
     print(f"Device: {device}, run: {RUN_NAME}, folds: {len(folds)}")
 
     # Load every recording once (only the selected channels)

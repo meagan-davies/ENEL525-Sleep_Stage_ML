@@ -11,7 +11,7 @@ LABEL_MAP = {0: 0, 1: 1, 2: 1, 3: 1, 4: 2}  # Wake, N1-N3 -> NREM, REM (-2 artif
 EPOCH_DURATION = 30
 LOW_FREQ, HIGH_FREQ = 0.3, 35.0
 TARGET_SFREQ = 100  # Hz, same as the reference paper -> 3000 samples per 30 s epoch
-MAX_RECORDINGS = 20  # only process this many recordings (None = all 128, which takes much longer)
+MAX_RECORDINGS = None  # only process this many recordings (None = all 128, which takes much longer)
 
 
 # Preprocess one PSG recording

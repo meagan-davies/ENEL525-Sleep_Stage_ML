@@ -29,31 +29,48 @@ From the project root directory, run:
       - `aws configure set default.s3.multipart_chunksize 16MB`
 
 ### Data Preprocessing
-Raw EEG recordings must be preprocessed before they can be used for model training. To preform the preprocessing this script can be used:
-- `python src/data/preprocessing.py`
+
+Raw EEG recordings must be preprocessed before they can be used for model training. Run:
+
+`python src/data/preprocessing.py`
 
 The script processes the PSG recordings by:
-- Selecting the six EEG channels
-- Applying bandpass filtering (0.3-35 Hz) and a 50 Hz notch filter
-- Extracting 30-second windows
+- Selecting six EEG channels (F3, F4, C3, C4, O1, O2)
+- Applying a 50 Hz notch filter and a 0.3–35 Hz bandpass filter
+- Resampling the signals to 100 Hz
+- Extracting 30-second epochs (3,000 samples per channel)
 - Mapping the original sleep-stage annotations into three classes: Wake, NREM, and REM
-- Excluding annotations with unsupported or invalid labels
+- Excluding epochs with unsupported or invalid annotations
 
-Processed recordings are saved as individual .npz files in data/processed/. Each file contains:
-- X: EEG signal epochs
-- y: Corresponding sleep-stage labels
+Processed recordings are saved as individual `.npz` files in `data/processed/`. Each file contains:
+- `X`: EEG signal epochs
+- `y`: Corresponding sleep-stage labels
+- `epoch_index`: Original epoch indices, used to identify gaps between consecutive epochs
 
 ### Train / Validation / Test Split
-`split.py` shuffles whole recordings (seed 42) and splits them 80/10/10 so that no participant appears in more than one split. `N_SUBJECTS` at the top of the script sets how many recordings are used. Each split file in `data/splits/` contains:
-- X: EEG epochs, y: labels, subject: recording ID per epoch, sfreq: sampling rate (Hz)
+`split.py` creates participant-level train, validation, and test splits to prevent recordings from the same participant appearing in multiple sets. The splits are saved in `data/folds.json`.
 
 ### CNN
-`cnn.py` trains a 1D CNN (4 conv blocks, global average pooling, linear head) on the normalized raw EEG:
-- Per-channel z-scoring using training-set statistics only
-- Class-weighted cross-entropy to handle class imbalance
-- Grid search over learning rate and dropout using validation macro-F1 only, early stopping on validation macro-F1
-- Final model retrained with 3 random seeds and evaluated once on the test set (accuracy, macro-F1, per-class precision/recall/F1, confusion matrix, learning curves)
 
+`cnn.py` trains a 1D Convolutional Neural Network (CNN) to classify EEG epochs into Wake, NREM, and REM sleep stages.
+
+The model consists of two stages:
+
+**Feature Extraction**
+- Four convolutional blocks, each containing two 1D convolution layers, ReLU activations, and max pooling.
+- A linear layer converts the extracted features into a 64-dimensional representation for each epoch.
+
+**Temporal Classification**
+- Three temporal convolution layers process the sequence of epoch representations.
+- Causal convolutions use the current epoch and the six preceding epochs to capture temporal context.
+- The final layer outputs predictions for the three sleep stages.
+
+**Training**
+- Per-channel z-score normalization using training-set statistics only.
+- Class-weighted cross-entropy loss to address class imbalance.
+- Adam optimizer with a learning rate of 0.0003.
+- Hyperparameter tuning using validation macro-F1.
+- Early stopping based on validation macro-F1 (maximum 15 training iterations, patience of 5).
 
 ### Pipeline
 Run all commands from the project root, in this order:
